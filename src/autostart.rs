@@ -1,0 +1,82 @@
+//! ログイン時の自動起動。スタートアップフォルダにショートカット（usage-bars.lnk）を置く。
+//!
+//! HKCU の Run キーは使わない。この PC（Windows 11 26H2, build 26300）では、Run キーに正しく登録しても
+//! ログオン時に Explorer がこの exe を実行しなかった（2026-12-08 22:58 のログオンで確認。理由は不明）。
+//! 同じ PC のスタートアップフォルダでは、AppData 内の exe を指すショートカットが起動している。
+
+use std::os::windows::process::CommandExt;
+use std::path::PathBuf;
+use std::process::{Command, Stdio};
+use std::ptr::null_mut;
+
+use windows_sys::Win32::System::Registry::{RegDeleteKeyValueW, RegGetValueW, HKEY_CURRENT_USER, RRF_RT_REG_SZ};
+
+const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+/// 以前の版が使っていた Run キーの値
+const RUN_KEY: &str = r"Software\Microsoft\Windows\CurrentVersion\Run";
+const RUN_NAME: &str = "usage-bars";
+
+fn link_path() -> Option<PathBuf> {
+    let appdata = std::env::var_os("APPDATA")?;
+    Some(PathBuf::from(appdata).join(r"Microsoft\Windows\Start Menu\Programs\Startup\usage-bars.lnk"))
+}
+
+/// スタートアップフォルダにショートカットがあるか
+pub fn enabled() -> bool {
+    link_path().is_some_and(|p| p.exists())
+}
+
+/// 自動起動を切り替える。失敗したらその説明を返す。
+pub fn set(on: bool) -> Result<(), String> {
+    remove_legacy_run_value();
+    let link = link_path().ok_or("スタートアップフォルダが分からない")?;
+    if !on {
+        return match std::fs::remove_file(&link) {
+            Ok(()) => Ok(()),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(e) => Err(format!("ショートカットを消せなかった: {e}")),
+        };
+    }
+    let exe = std::env::current_exe().map_err(|e| format!("exe の場所が分からない: {e}"))?;
+    let dir = exe.parent().map(|d| d.to_path_buf()).unwrap_or_default();
+    // ショートカットは WScript.Shell で作る。パスは環境変数で渡し、引用符の扱いを避ける
+    let script = "$s = (New-Object -ComObject WScript.Shell).CreateShortcut($env:UB_LINK); \
+                  $s.TargetPath = $env:UB_EXE; $s.WorkingDirectory = $env:UB_DIR; $s.Save()";
+    let status = Command::new("powershell.exe")
+        .args(["-NoProfile", "-NonInteractive", "-Command", script])
+        .env("UB_LINK", &link)
+        .env("UB_EXE", &exe)
+        .env("UB_DIR", &dir)
+        .creation_flags(CREATE_NO_WINDOW)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .map_err(|e| format!("powershell.exe: {e}"))?;
+    if status.success() && link.exists() {
+        Ok(())
+    } else {
+        Err("ショートカットを作れなかった".into())
+    }
+}
+
+fn wide(s: &str) -> Vec<u16> {
+    s.encode_utf16().chain(std::iter::once(0)).collect()
+}
+
+/// 以前の版が Run キーに書いた値を消す（この exe を指しているときだけ）
+fn remove_legacy_run_value() {
+    let (k, n) = (wide(RUN_KEY), wide(RUN_NAME));
+    let mut buf = [0u16; 1024];
+    let mut size = (buf.len() * 2) as u32;
+    let rc = unsafe { RegGetValueW(HKEY_CURRENT_USER, k.as_ptr(), n.as_ptr(), RRF_RT_REG_SZ, null_mut(), buf.as_mut_ptr().cast(), &mut size) };
+    if rc != 0 {
+        return;
+    }
+    let len = (size as usize / 2).saturating_sub(1).min(buf.len());
+    let value = String::from_utf16_lossy(&buf[..len]).to_lowercase();
+    let exe = std::env::current_exe().map(|e| e.display().to_string().to_lowercase());
+    if exe.is_ok_and(|e| value.contains(&e)) {
+        unsafe { RegDeleteKeyValueW(HKEY_CURRENT_USER, k.as_ptr(), n.as_ptr()) };
+    }
+}
