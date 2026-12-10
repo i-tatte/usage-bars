@@ -9,6 +9,7 @@ mod fetch;
 mod model;
 mod parse;
 mod timefmt;
+mod screenoff;
 mod worker;
 
 use std::cell::RefCell;
@@ -21,7 +22,8 @@ use windows_sys::Win32::Graphics::Gdi::*;
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::System::Threading::CreateMutexW;
 use windows_sys::Win32::UI::HiDpi::{GetDpiForWindow, SetProcessDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2};
-use windows_sys::Win32::UI::Input::KeyboardAndMouse::ReleaseCapture;
+use windows_sys::Win32::System::SystemInformation::GetTickCount;
+use windows_sys::Win32::UI::Input::KeyboardAndMouse::{GetLastInputInfo, ReleaseCapture, LASTINPUTINFO};
 use windows_sys::Win32::UI::Shell::*;
 use windows_sys::Win32::UI::WindowsAndMessaging::*;
 
@@ -31,11 +33,17 @@ use worker::{now_unix, Shared};
 
 const WM_APP_TRAY: u32 = WM_APP + 1;
 const WM_APP_DATA: u32 = WM_APP + 2;
+/// 画面の状態の変化（wParam: 0 消灯, 1 点灯）。電源の通知を自分宛てに積み直したもの
+const WM_APP_DISPLAY: u32 = WM_APP + 3;
 const TIMER_TICK: usize = 1;
 const TICK_MS: u32 = 30_000;
 /// 画面OFF までの間。クリックした手の動きですぐ点き直さないよう少し待つ
-const TIMER_SCREEN_OFF: usize = 2;
-const SCREEN_OFF_DELAY_MS: u32 = 500;
+/// 画面OFF で画面が消えなかったときに、元の時間へ戻すまでの猶予
+const TIMER_SCREEN_OFF_GIVEUP: usize = 2;
+const SCREEN_OFF_GIVEUP_MS: u32 = 15_000;
+/// 画面OFF で消えたあと、入力があったかを見る間隔
+const TIMER_SCREEN_OFF_WATCH: usize = 3;
+const SCREEN_OFF_WATCH_MS: u32 = 250;
 
 const ID_SHOW: usize = 10;
 const ID_TOPMOST: usize = 11;
@@ -61,6 +69,10 @@ struct App {
     taskbar_created: u32,
     /// トレイアイコンを登録できたか。ログオン直後は通知領域の準備前で失敗することがある
     tray_ok: bool,
+    /// 画面OFF を始めてから、画面が実際に消えたか
+    screen_off_seen: bool,
+    /// 画面が消えたときの GetTickCount
+    screen_off_at: u32,
 }
 
 thread_local! {
@@ -216,9 +228,7 @@ unsafe fn command(hwnd: HWND, id: usize) {
         ID_REFRESH => {
             with_app(|a| a.tx.as_ref().map(|tx| tx.send(true)));
         }
-        ID_SCREEN_OFF => {
-            SetTimer(hwnd, TIMER_SCREEN_OFF, SCREEN_OFF_DELAY_MS, None);
-        }
+        ID_SCREEN_OFF => begin_screen_off(hwnd),
         ID_AUTOSTART => {
             if let Err(e) = autostart::set(!autostart::enabled()) {
                 let (text, caption) = (wide(&e), wide("usage-bars"));
@@ -229,6 +239,41 @@ unsafe fn command(hwnd: HWND, id: usize) {
             DestroyWindow(hwnd);
         }
         _ => {}
+    }
+}
+
+/// 画面OFF を始める。元の「ディスプレイの電源を切る」時間を保存してから短くし、Windows 自身に画面を消させる。
+/// 無操作タイムアウトと同じ経路なので、Windows も画面が消えたと扱う
+unsafe fn begin_screen_off(hwnd: HWND) {
+    if with_app(|a| a.cfg.restore_timeout.is_some()) != Some(false) {
+        return; // すでに途中
+    }
+    let Some(orig) = screenoff::read_timeout() else { return };
+    if orig.0 <= screenoff::SHORT_TIMEOUT && orig.1 <= screenoff::SHORT_TIMEOUT {
+        return; // 戻す値として使えない
+    }
+    with_app(|a| {
+        a.cfg.restore_timeout = Some(orig);
+        a.screen_off_seen = false;
+        config::save(&a.cfg);
+    });
+    if screenoff::write_timeout(screenoff::SHORT_TIMEOUT, screenoff::SHORT_TIMEOUT) {
+        SetTimer(hwnd, TIMER_SCREEN_OFF_GIVEUP, SCREEN_OFF_GIVEUP_MS, None);
+    } else {
+        end_screen_off(hwnd);
+    }
+}
+
+/// 画面OFF を終える。「ディスプレイの電源を切る」時間を元に戻す
+unsafe fn end_screen_off(hwnd: HWND) {
+    KillTimer(hwnd, TIMER_SCREEN_OFF_GIVEUP);
+    KillTimer(hwnd, TIMER_SCREEN_OFF_WATCH);
+    let Some(Some((ac, dc))) = with_app(|a| a.cfg.restore_timeout) else { return };
+    if screenoff::write_timeout(ac, dc) {
+        with_app(|a| {
+            a.cfg.restore_timeout = None;
+            config::save(&a.cfg);
+        });
     }
 }
 
@@ -273,10 +318,49 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             }
             0
         }
-        WM_TIMER if wp == TIMER_SCREEN_OFF => {
-            KillTimer(hwnd, TIMER_SCREEN_OFF);
-            // 無操作時にディスプレイを切るのと同じ、モニター電源オフ（2）。マウスかキーで戻る
-            DefWindowProcW(hwnd, WM_SYSCOMMAND, SC_MONITORPOWER as usize, 2);
+        WM_APP_DISPLAY => {
+            if wp == 0 {
+                // 画面OFF で消えた。戻るまで入力を見張る
+                let pending = with_app(|a| {
+                    let p = a.cfg.restore_timeout.is_some();
+                    if p && !a.screen_off_seen {
+                        a.screen_off_seen = true;
+                        a.screen_off_at = GetTickCount();
+                    }
+                    p
+                });
+                if pending == Some(true) {
+                    KillTimer(hwnd, TIMER_SCREEN_OFF_GIVEUP);
+                    SetTimer(hwnd, TIMER_SCREEN_OFF_WATCH, SCREEN_OFF_WATCH_MS, None);
+                }
+            } else if with_app(|a| a.cfg.restore_timeout.is_some() && a.screen_off_seen) == Some(true) {
+                // 画面OFF のあと戻ってきた。元の時間に戻す
+                end_screen_off(hwnd);
+            }
+            0
+        }
+        WM_TIMER if wp == TIMER_SCREEN_OFF_WATCH => {
+            // 点灯の通知が来なくても、消えたあとに入力があれば戻ってきたとみなす
+            let off_at = with_app(|a| (a.cfg.restore_timeout.is_some() && a.screen_off_seen).then_some(a.screen_off_at));
+            match off_at {
+                Some(Some(t)) => {
+                    let mut lii = LASTINPUTINFO { cbSize: std::mem::size_of::<LASTINPUTINFO>() as u32, dwTime: 0 };
+                    if GetLastInputInfo(&mut lii) != 0 && (lii.dwTime.wrapping_sub(t) as i32) > 0 {
+                        end_screen_off(hwnd);
+                    }
+                }
+                _ => {
+                    KillTimer(hwnd, TIMER_SCREEN_OFF_WATCH);
+                }
+            }
+            0
+        }
+        WM_TIMER if wp == TIMER_SCREEN_OFF_GIVEUP => {
+            // 他のアプリが画面を点けたままにしているなどで消えなかった。元の時間に戻す
+            KillTimer(hwnd, TIMER_SCREEN_OFF_GIVEUP);
+            if with_app(|a| !a.screen_off_seen) == Some(true) {
+                end_screen_off(hwnd);
+            }
             0
         }
         WM_TIMER | WM_APP_DATA | WM_TIMECHANGE => {
@@ -290,8 +374,23 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             0
         }
         WM_POWERBROADCAST => {
-            if wp as u32 == PBT_APMRESUMEAUTOMATIC {
-                with_app(|a| a.tx.as_ref().map(|tx| tx.send(false)));
+            match wp as u32 {
+                PBT_APMRESUMEAUTOMATIC => {
+                    with_app(|a| a.tx.as_ref().map(|tx| tx.send(false)));
+                }
+                PBT_POWERSETTINGCHANGE => {
+                    // この通知は他の処理の最中（トレイの更新など）にも届く。取りこぼさないよう積み直してから扱う
+                    match screenoff::display_state(lp) {
+                        Some(screenoff::Display::Off) => {
+                            PostMessageW(hwnd, WM_APP_DISPLAY, 0, 0);
+                        }
+                        Some(screenoff::Display::On) => {
+                            PostMessageW(hwnd, WM_APP_DISPLAY, 1, 0);
+                        }
+                        _ => {}
+                    }
+                }
+                _ => {}
             }
             1
         }
@@ -308,6 +407,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             0
         }
         WM_DESTROY => {
+            end_screen_off(hwnd);
             with_app(|a| {
                 let nid = a.tray_data();
                 Shell_NotifyIconW(NIM_DELETE, &nid);
@@ -366,6 +466,13 @@ fn main() {
         SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
 
         let mut cfg = config::load();
+        // 前回、画面OFF の途中で終わっていたら「ディスプレイの電源を切る」時間を戻す
+        if let Some((ac, dc)) = cfg.restore_timeout {
+            if screenoff::write_timeout(ac, dc) {
+                cfg.restore_timeout = None;
+                config::save(&cfg);
+            }
+        }
         let hinst = GetModuleHandleW(null());
         let class = wide("UsageBarsWindow");
         let wc = WNDCLASSEXW {
@@ -414,6 +521,8 @@ fn main() {
             tip: String::new(),
             taskbar_created: RegisterWindowMessageW(tb.as_ptr()),
             tray_ok: false,
+            screen_off_seen: false,
+            screen_off_at: 0,
         };
         APP.with(|a| *a.borrow_mut() = Some(app));
         with_app(|a| {
@@ -425,6 +534,7 @@ fn main() {
             ShowWindow(hwnd, SW_SHOWNOACTIVATE);
         }
         SetTimer(hwnd, TIMER_TICK, TICK_MS, None);
+        screenoff::register(hwnd);
 
         let mut msg: MSG = std::mem::zeroed();
         while GetMessageW(&mut msg, null_mut(), 0, 0) > 0 {

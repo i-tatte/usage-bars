@@ -16,11 +16,14 @@ pub struct Config {
     pub distro: Option<String>,
     /// ウィンドウの不透明度 0..255
     pub alpha: u8,
+    /// 画面OFF の途中なら、元の「ディスプレイの電源を切る」時間（電源接続時, バッテリー時）。
+    /// アプリが途中で落ちても、次の起動で戻せるよう保存しておく
+    pub restore_timeout: Option<(u32, u32)>,
 }
 
 impl Default for Config {
     fn default() -> Self {
-        Config { pos: None, topmost: true, visible: true, interval: 300, margin: 0.05, distro: None, alpha: 255 }
+        Config { pos: None, topmost: true, visible: true, interval: 300, margin: 0.05, distro: None, alpha: 255, restore_timeout: None }
     }
 }
 
@@ -53,6 +56,9 @@ pub fn parse(text: &str) -> Config {
             "margin" => c.margin = v.parse().map_or(c.margin, |m: f64| m.clamp(0.0, 0.5)),
             "distro" => c.distro = Some(v.to_string()).filter(|s| !s.is_empty()),
             "alpha" => c.alpha = v.parse().map_or(c.alpha, |a: u8| a.max(64)),
+            "restore_timeout" => {
+                c.restore_timeout = v.split_once(',').and_then(|(a, d)| Some((a.trim().parse().ok()?, d.trim().parse().ok()?)))
+            }
             _ => {}
         }
     }
@@ -76,6 +82,9 @@ pub fn save(c: &Config) {
         c.distro.as_deref().unwrap_or(""),
         c.alpha
     );
+    if let Some((ac, dc)) = c.restore_timeout {
+        s += &format!("restore_timeout={ac},{dc}\n");
+    }
     let _ = std::fs::create_dir_all(dir());
     let _ = std::fs::write(path(), s);
 }
@@ -93,6 +102,13 @@ mod tests {
         assert_eq!(c.margin, 0.1);
         assert_eq!(c.distro.as_deref(), Some("Ubuntu"));
         assert_eq!(c.alpha, 200);
+    }
+
+    #[test]
+    fn restore_timeout_roundtrip() {
+        assert_eq!(parse("restore_timeout=1800,180\n").restore_timeout, Some((1800, 180)));
+        assert_eq!(parse("restore_timeout=bad\n").restore_timeout, None);
+        assert_eq!(parse("").restore_timeout, None);
     }
 
     #[test]
