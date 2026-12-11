@@ -40,6 +40,14 @@ pub fn set(on: bool) -> Result<(), String> {
         };
     }
     let exe = std::env::current_exe().map_err(|e| format!("exe の場所が分からない: {e}"))?;
+    if in_package_cache(&exe.display().to_string()) {
+        return Err(format!(
+            "この usage-bars は別のアプリ専用の場所から動いています:\n{}\n\n\
+             このままショートカットを作ると、ログオン時に起動できなくなります。\
+             エクスプローラーから exe を直接起動してから、もう一度選んでください。",
+            exe.display()
+        ));
+    }
     let dir = exe.parent().map(|d| d.to_path_buf()).unwrap_or_default();
     // ショートカットは WScript.Shell で作る。パスは環境変数で渡し、引用符の扱いを避ける
     let script = "$s = (New-Object -ComObject WScript.Shell).CreateShortcut($env:UB_LINK); \
@@ -62,6 +70,14 @@ pub fn set(on: bool) -> Result<(), String> {
     }
 }
 
+/// MSIX パッケージのアプリ（Claude デスクトップなど）の中から起動されると、AppData に置いた exe が
+/// そのアプリ専用の `...\AppData\Local\Packages\<名前>\LocalCache\...` に振り替えられ、current_exe もそこを返す。
+/// そこはそのアプリの外（ログオン時の Explorer）から当てにできない
+fn in_package_cache(path: &str) -> bool {
+    let p = path.to_lowercase().replace('/', "\\");
+    p.contains("\\appdata\\local\\packages\\") && p.contains("\\localcache\\")
+}
+
 fn wide(s: &str) -> Vec<u16> {
     s.encode_utf16().chain(std::iter::once(0)).collect()
 }
@@ -80,5 +96,18 @@ fn remove_legacy_run_value() {
     let exe = std::env::current_exe().map(|e| e.display().to_string().to_lowercase());
     if exe.is_ok_and(|e| value.contains(&e)) {
         unsafe { RegDeleteKeyValueW(HKEY_CURRENT_USER, k.as_ptr(), n.as_ptr()) };
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::in_package_cache;
+
+    #[test]
+    fn detects_package_cache_paths() {
+        assert!(in_package_cache(r"C:\Users\a\AppData\Local\Packages\Claude_abc\LocalCache\Local\usage-bars\usage-bars.exe"));
+        assert!(in_package_cache("C:/Users/a/AppData/Local/Packages/X_1/LocalCache/Roaming/u.exe"));
+        assert!(!in_package_cache(r"C:\Users\a\AppData\Local\usage-bars\usage-bars.exe"));
+        assert!(!in_package_cache(r"D:\Tools\Packages\LocalCache\usage-bars.exe"));
     }
 }
