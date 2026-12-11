@@ -1,6 +1,6 @@
 [package]
 name = "usage-bars"
-version = "0.1.0"
+version = "0.1.1"
 edition = "2021"
 description = "Claude と agy の使用量を横棒で常時表示する Windows 常駐アプリ"
 
